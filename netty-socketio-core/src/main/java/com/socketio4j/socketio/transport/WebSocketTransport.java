@@ -42,6 +42,9 @@ import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.codec.CodecException;
+import io.netty.handler.codec.TooLongFrameException;
+import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -52,10 +55,12 @@ import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.CorruptedWebSocketFrameException;
 import io.netty.handler.codec.http.websocketx.PingWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.PongWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocket13FrameDecoder;
+import io.netty.handler.codec.http.websocketx.WebSocketCloseStatus;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketFrameAggregator;
 import io.netty.handler.codec.http.websocketx.WebSocketServerHandshaker;
@@ -104,6 +109,14 @@ public class WebSocketTransport extends ChannelInboundHandlerAdapter {
         } else if (msg instanceof BinaryWebSocketFrame
                     || msg instanceof TextWebSocketFrame) {
             ByteBufHolder frame = (ByteBufHolder) msg;
+            if (isOversizedFrame(frame)) {
+                int payloadBytes = frame.content().readableBytes();
+                frame.release();
+                log.warn("WebSocket frame payload ({} bytes) exceeds maxFramePayloadLength ({} bytes), closing channel: {}",
+                        payloadBytes, configuration.getMaxFramePayloadLength(), ctx.channel().remoteAddress());
+                closeWithStatus(ctx, WebSocketCloseStatus.MESSAGE_TOO_BIG);
+                return;
+            }
             ClientHead client = clientsBox.get(ctx.channel());
             if (client == null) {
                 log.debug("Client with was already disconnected. Channel closed!");
@@ -316,6 +329,40 @@ public class WebSocketTransport extends ChannelInboundHandlerAdapter {
         }
 
         log.debug("сlient {} handshake completed", sessionId);
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
+        if (cause instanceof TooLongFrameException
+                || cause instanceof DecompressionException
+                || (cause instanceof CodecException && cause.getCause() instanceof DecompressionException)) {
+            log.warn("WebSocket frame decompression or size limit exceeded on channel {}: {}",
+                    ctx.channel().remoteAddress(), cause.getMessage());
+            closeWithStatus(ctx, WebSocketCloseStatus.MESSAGE_TOO_BIG);
+            return;
+        }
+        if (cause instanceof CorruptedWebSocketFrameException || cause instanceof CodecException) {
+            log.warn("Corrupted WebSocket frame on channel {}: {}",
+                    ctx.channel().remoteAddress(), cause.getMessage());
+            closeWithStatus(ctx, WebSocketCloseStatus.PROTOCOL_ERROR);
+            return;
+        }
+        super.exceptionCaught(ctx, cause);
+    }
+
+    private boolean isOversizedFrame(ByteBufHolder frame) {
+        return configuration != null
+                && configuration.getMaxFramePayloadLength() > 0
+                && frame.content().readableBytes() > configuration.getMaxFramePayloadLength();
+    }
+
+    private void closeWithStatus(ChannelHandlerContext ctx, WebSocketCloseStatus status) {
+        if (ctx.channel().isActive()) {
+            ctx.channel().writeAndFlush(new CloseWebSocketFrame(status))
+                    .addListener(ChannelFutureListener.CLOSE);
+        } else {
+            ctx.close();
+        }
     }
 
     private String getWebSocketLocation(HttpRequest req) {

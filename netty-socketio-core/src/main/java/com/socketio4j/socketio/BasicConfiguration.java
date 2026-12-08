@@ -78,7 +78,8 @@ public abstract class BasicConfiguration {
     protected boolean httpCompression = true;
 
     protected boolean websocketCompression = true;
-    protected int decompressionBufferSize = 0;
+    protected int decompressionBufferSize = 64 * 1024;
+    private boolean decompressionBufferSizeExplicitlySet = false;
 
 
     protected boolean randomSession = false;
@@ -151,7 +152,12 @@ public abstract class BasicConfiguration {
 
         setHttpCompression(conf.isHttpCompression());
         setWebsocketCompression(conf.isWebsocketCompression());
-        setDecompressionBufferSize(conf.getDecompressionBufferSize());
+        if (conf.decompressionBufferSizeExplicitlySet) {
+            setDecompressionBufferSize(conf.getDecompressionBufferSize());
+        } else {
+            this.decompressionBufferSize = conf.getDecompressionBufferSize();
+            this.decompressionBufferSizeExplicitlySet = false;
+        }
         setRandomSession(conf.randomSession);
         setNeedClientAuth(conf.isNeedClientAuth());
         setMetrics(conf.getMetrics());
@@ -358,6 +364,9 @@ public abstract class BasicConfiguration {
      */
     public void setMaxFramePayloadLength(int maxFramePayloadLength) {
         this.maxFramePayloadLength = maxFramePayloadLength;
+        if (!decompressionBufferSizeExplicitlySet && maxFramePayloadLength > 0) {
+            this.decompressionBufferSize = maxFramePayloadLength;
+        }
     }
 
     public int getMaxFramePayloadLength() {
@@ -583,15 +592,17 @@ public abstract class BasicConfiguration {
      * Set the maximum decompression buffer size for WebSocket compression.
      * Used to limit memory consumption during WebSocket message decompression.
      * <p>
-     * Default is <code>65536</code> (64 KB). Set to <code>0</code> for unlimited.
+     * Default is <code>65536</code> (64 KB), tracking {@link #setMaxFramePayloadLength(int)}
+     * unless explicitly overridden. Set to <code>0</code> for unlimited.
      *
-     * `@param` decompressionBufferSize - buffer size in bytes, or 0 for [unlimited/default]
+     * @param decompressionBufferSize - buffer size in bytes, or 0 for unlimited
      */
     public void setDecompressionBufferSize(int decompressionBufferSize) {
         if (decompressionBufferSize < 0) {
             throw new IllegalArgumentException("decompressionBufferSize must be non-negative");
         }
         this.decompressionBufferSize = decompressionBufferSize;
+        this.decompressionBufferSizeExplicitlySet = true;
     }
 
     public boolean isWebsocketCompression() {
