@@ -27,7 +27,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
-import net.agkn.hll.HLL;
 
 /**
  * Per-namespace metric container.
@@ -57,10 +56,10 @@ public final class NamespaceMeters {
      * (namespace:eventName hashed externally)
      */
     // executor-thread only (never exposed)
-    private final HLL unknownEventActive;
+    private final HyperLogLog unknownEventActive;
 
     // scraper threads only (immutable snapshot)
-    private final AtomicReference<HLL> unknownEventPublished;
+    private final AtomicReference<HyperLogLog> unknownEventPublished;
 
 
     /* ===================== ACK ===================== */
@@ -119,7 +118,7 @@ public final class NamespaceMeters {
 
         long now = System.nanoTime();
         if (now - lastPublishNanos >= PUBLISH_INTERVAL_NANOS) {
-            unknownEventPublished.set(copy(unknownEventActive));
+            unknownEventPublished.set(unknownEventActive.snapshot());
             lastPublishNanos = now;
         }
     }
@@ -159,10 +158,6 @@ public final class NamespaceMeters {
         return ackLatency;
     }
 
-    private static HLL copy(HLL src) {
-        return HLL.fromBytes(src.toBytes());
-    }
-
 
     /* ===================== Constructor ===================== */
 
@@ -197,9 +192,9 @@ public final class NamespaceMeters {
 
         /* ---------- Unknown Event Cardinality ---------- */
 
-        this.unknownEventActive = new HLL(14, 5);
+        this.unknownEventActive = new HyperLogLog();
         this.unknownEventPublished =
-                new AtomicReference<>(copy(unknownEventActive));
+                new AtomicReference<>(unknownEventActive.snapshot());
 
         Gauge.builder(
                 "socketio.event.unknown.distinct.estimate",

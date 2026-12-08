@@ -16,6 +16,12 @@
  */
 package com.socketio4j.socketio.metrics;
 
+import java.io.File;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -277,5 +283,60 @@ class MicrometerSocketIOMetricsTest {
 
         assertThat(SocketIOMetrics.noop()).isSameAs(noop);
         assertThat(registry.getMeters()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Should load and record all Micrometer metrics without lz4-java or hll on runtime classpath")
+    void shouldWorkWithoutLz4OrHllOnRuntimeClasspath() throws Exception {
+        String classpath = System.getProperty("java.class.path");
+        String[] entries = classpath.split(File.pathSeparator);
+        List<URL> filteredUrls = new ArrayList<>();
+        for (String entry : entries) {
+            String lower = entry.toLowerCase();
+            if (!lower.contains("lz4") && !lower.contains("/hll/") && !lower.endsWith(".jar!hll")
+                    && !new File(entry).getName().startsWith("hll-")) {
+                filteredUrls.add(new File(entry).toURI().toURL());
+            }
+        }
+
+        ClassLoader parent = ClassLoader.getSystemClassLoader().getParent();
+        try (URLClassLoader isolatedLoader = new URLClassLoader(
+                filteredUrls.toArray(new URL[0]), parent) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.startsWith("net.jpountz.") || name.startsWith("net.agkn.")) {
+                    throw new ClassNotFoundException("Blocked optional/provided class: " + name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        }) {
+            assertThatThrownBy(() -> Class.forName("net.jpountz.xxhash.XXHashFactory", false, isolatedLoader))
+                    .isInstanceOf(ClassNotFoundException.class);
+            assertThatThrownBy(() -> Class.forName("net.agkn.hll.HLL", false, isolatedLoader))
+                    .isInstanceOf(ClassNotFoundException.class);
+
+            Class<?> registryInterface = Class.forName(
+                    "io.micrometer.core.instrument.MeterRegistry", true, isolatedLoader);
+            Class<?> simpleRegistryClass = Class.forName(
+                    "io.micrometer.core.instrument.simple.SimpleMeterRegistry", true, isolatedLoader);
+            Object isolatedRegistry = simpleRegistryClass.getDeclaredConstructor().newInstance();
+
+            Class<?> factoryClass = Class.forName(
+                    "com.socketio4j.socketio.metrics.MicrometerMetricsFactory", true, isolatedLoader);
+            Method usingMethod = factoryClass.getMethod("using", registryInterface, boolean.class);
+            Object isolatedMetrics = usingMethod.invoke(null, isolatedRegistry, true);
+
+            Class<?> metricsClass = isolatedMetrics.getClass();
+            metricsClass.getMethod("connect", String.class).invoke(isolatedMetrics, "chat");
+            metricsClass.getMethod("eventReceived", String.class).invoke(isolatedMetrics, "chat");
+            metricsClass.getMethod("unknownEventReceived", String.class).invoke(isolatedMetrics, "chat");
+            metricsClass.getMethod("unknownEventNames", String.class, String.class)
+                    .invoke(isolatedMetrics, "chat", "unexpected_client_event");
+            metricsClass.getMethod("ackSent", String.class, long.class)
+                    .invoke(isolatedMetrics, "chat", 15_000L);
+            metricsClass.getMethod("disconnect", String.class).invoke(isolatedMetrics, "chat");
+            metricsClass.getMethod("close").invoke(isolatedMetrics);
+            simpleRegistryClass.getMethod("close").invoke(isolatedRegistry);
+        }
     }
 }

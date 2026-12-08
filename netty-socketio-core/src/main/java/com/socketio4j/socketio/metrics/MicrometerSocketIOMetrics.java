@@ -16,7 +16,6 @@
  */
 package com.socketio4j.socketio.metrics;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,16 +25,12 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import io.micrometer.core.instrument.MeterRegistry;
-import net.jpountz.xxhash.XXHash64;
-import net.jpountz.xxhash.XXHashFactory;
 
 
 public final class MicrometerSocketIOMetrics implements SocketIOMetrics {
 
     private final MeterRegistry registry;
     private final boolean histogramEnabled;
-    private static final XXHash64 XX_HASH =
-            XXHashFactory.fastestInstance().hash64();
     private final ExecutorService executorService = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(4096),
@@ -47,8 +42,7 @@ public final class MicrometerSocketIOMetrics implements SocketIOMetrics {
             new ThreadPoolExecutor.DiscardPolicy()
     );
     private static long hashToLong(String key) {
-        byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
-        return XX_HASH.hash(bytes, 0, bytes.length, 0);
+        return HyperLogLog.hash64(key);
     }
 
     /* ===================== Constructors ===================== */
