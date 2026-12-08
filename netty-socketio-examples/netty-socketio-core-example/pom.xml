@@ -16,7 +16,6 @@
 
     <properties>
         <micrometer.version>1.16.1</micrometer.version>
-        <hll.version>1.6.0</hll.version>
         <netty.version>4.2.16.Final</netty.version>
         <jackson.version>2.22.0</jackson.version>
     </properties>
@@ -105,18 +104,6 @@
         </dependency>
 
         <!-- Utils -->
-        <dependency>
-            <groupId>net.agkn</groupId>
-            <artifactId>hll</artifactId>
-            <version>${hll.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>at.yawk.lz4</groupId>
-            <artifactId>lz4-java</artifactId>
-            <version>1.11.4</version>
-        </dependency>
-
         <dependency>
             <groupId>org.jspecify</groupId>
             <artifactId>jspecify</artifactId>
