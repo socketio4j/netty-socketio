@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Queue;
+import java.util.UUID;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 
@@ -61,9 +62,13 @@ import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http.cookie.CookieHeaderNames;
+import io.netty.handler.codec.http.cookie.DefaultCookie;
+import io.netty.handler.codec.http.cookie.ServerCookieEncoder;
 import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.util.Attribute;
 import io.netty.util.AttributeKey;
 import io.netty.util.CharsetUtil;
@@ -90,10 +95,13 @@ public class EncoderHandler extends ChannelOutboundHandlerAdapter {
 
     private String version;
     private Configuration configuration;
+    private final boolean sslConfigured;
 
     public EncoderHandler(Configuration configuration, PacketEncoder encoder) throws IOException {
         this.encoder = encoder;
         this.configuration = configuration;
+        this.sslConfigured = configuration.getSocketSslConfig() != null
+                && configuration.getSocketSslConfig().hasKeyStore();
 
         if (configuration.isAddVersionHeader()) {
             readVersion();
@@ -124,7 +132,7 @@ public class EncoderHandler extends ChannelOutboundHandlerAdapter {
         HttpResponse res = new DefaultHttpResponse(HTTP_1_1, HttpResponseStatus.OK);
 
         if (msg.getSessionId() != null) {
-            res.headers().add(HttpHeaderNames.SET_COOKIE, "io=" + msg.getSessionId());
+            res.headers().add(HttpHeaderNames.SET_COOKIE, encodeSessionCookie(ctx.channel(), msg.getSessionId()));
         }
         res.headers().add(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE)
                 .add(HttpHeaderNames.ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
@@ -149,7 +157,7 @@ public class EncoderHandler extends ChannelOutboundHandlerAdapter {
         res.headers().add(HttpHeaderNames.CONTENT_TYPE, type)
                 .add(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         if (msg.getSessionId() != null) {
-            res.headers().add(HttpHeaderNames.SET_COOKIE, "io=" + msg.getSessionId());
+            res.headers().add(HttpHeaderNames.SET_COOKIE, encodeSessionCookie(channel, msg.getSessionId()));
         }
 
         String origin = channel.attr(ORIGIN).get();
@@ -227,6 +235,25 @@ public class EncoderHandler extends ChannelOutboundHandlerAdapter {
                 encBuf.release();
             }
         }
+    }
+
+    private String encodeSessionCookie(Channel channel, UUID sessionId) {
+        DefaultCookie cookie = new DefaultCookie("io", sessionId.toString());
+        String cookiePath = configuration.getContext();
+        if (cookiePath == null || cookiePath.isEmpty()) {
+            cookiePath = "/";
+        }
+        cookie.setPath(cookiePath);
+        cookie.setHttpOnly(true);
+        cookie.setSameSite(CookieHeaderNames.SameSite.Lax);
+        if (isSecureChannel(channel)) {
+            cookie.setSecure(true);
+        }
+        return ServerCookieEncoder.STRICT.encode(cookie);
+    }
+
+    private boolean isSecureChannel(Channel channel) {
+        return sslConfigured || (channel != null && channel.pipeline().get(SslHandler.class) != null);
     }
 
     private void addOriginHeaders(String origin, HttpResponse res) {

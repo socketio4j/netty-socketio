@@ -228,7 +228,7 @@ public interface NettySocketIOBasicConfigMapping {
      * random session
      * @see BasicConfiguration#isRandomSession()
      */
-    @WithDefault("false")
+    @WithDefault("true")
     boolean randomSession();
 
     /**

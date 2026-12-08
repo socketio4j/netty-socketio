@@ -748,6 +748,45 @@ public class AuthorizeHandlerTest {
         org.mockito.Mockito.verify(disconnectedClient, org.mockito.Mockito.never()).send(org.mockito.Mockito.any(Packet.class));
     }
 
+    @Test
+    @DisplayName("Default Configuration - Should Ignore Client Supplied io Cookie And Header To Prevent Session Fixation")
+    void testDefaultRandomSession_ShouldIgnoreClientSuppliedSessionId() {
+        Configuration defaultConfig = new Configuration();
+        assertThat(defaultConfig.isRandomSession()).isTrue();
+        defaultConfig.setTransports(Transport.POLLING);
+
+        AuthorizeHandler defaultAuthHandler = new AuthorizeHandler(
+                CONNECT_PATH, scheduler, defaultConfig, new NamespacesHub(defaultConfig),
+                storeFactory, disconnectable, ackManager, clientsBox
+        );
+        EmbeddedChannel testChannel = new EmbeddedChannel() {
+            @Override
+            public java.net.SocketAddress remoteAddress() {
+                return new java.net.InetSocketAddress("127.0.0.1", 12345);
+            }
+
+            @Override
+            public java.net.SocketAddress localAddress() {
+                return new java.net.InetSocketAddress("127.0.0.1", 8080);
+            }
+        };
+        testChannel.pipeline().addLast(defaultAuthHandler);
+        try {
+            UUID attackerUuid = UUID.fromString("11111111-2222-3333-4444-555555555555");
+            FullHttpRequest request = createHttpRequest(CONNECT_PATH + "?EIO=4&transport=polling", TEST_ORIGIN);
+            request.headers().set(HttpHeaderNames.COOKIE, "io=" + attackerUuid);
+            request.headers().set("io", attackerUuid.toString());
+
+            testChannel.writeInbound(request);
+
+            ClientHead created = testChannel.attr(ClientHead.CLIENT).get();
+            assertThat(created).isNotNull();
+            assertThat(created.getSessionId()).isNotEqualTo(attackerUuid);
+        } finally {
+            testChannel.finishAndReleaseAll();
+        }
+    }
+
 
     /**
      * Creates a test HTTP request with the specified URI and origin.
