@@ -203,6 +203,112 @@ public class WebSocketTransportTest {
     verify(clientHead, never()).send(any());
   }
 
+  @Test
+  public void testDefaultDecompressionBufferSizeAndTracking() {
+    com.socketio4j.socketio.Configuration config = new com.socketio4j.socketio.Configuration();
+    assertEquals(64 * 1024, config.getDecompressionBufferSize(),
+        "Default decompressionBufferSize must match 64KB default maxFramePayloadLength");
+
+    config.setMaxFramePayloadLength(1024 * 1024);
+    assertEquals(1024 * 1024, config.getDecompressionBufferSize(),
+        "Implicit decompressionBufferSize should scale with maxFramePayloadLength");
+
+    config.setDecompressionBufferSize(128 * 1024);
+    config.setMaxFramePayloadLength(2 * 1024 * 1024);
+    assertEquals(128 * 1024, config.getDecompressionBufferSize(),
+        "Explicit decompressionBufferSize must be preserved across maxFramePayloadLength updates");
+
+    config.setDecompressionBufferSize(0);
+    com.socketio4j.socketio.Configuration cloned =
+        new com.socketio4j.socketio.Configuration((com.socketio4j.socketio.BasicConfiguration) config);
+    assertEquals(0, cloned.getDecompressionBufferSize(),
+        "Explicitly setting 0 (unlimited) must survive Configuration copy");
+  }
+
+  @Test
+  public void testOversizedInflatedSingleFrameRejectedWithMessageTooBig() {
+    ClientsBox clientsBox = mock(ClientsBox.class);
+    ClientHead clientHead = mock(ClientHead.class);
+    when(clientsBox.get(any(io.netty.channel.Channel.class))).thenReturn(clientHead);
+
+    com.socketio4j.socketio.Configuration config = new com.socketio4j.socketio.Configuration();
+    config.setMaxFramePayloadLength(1024);
+    config.setDecompressionBufferSize(0);
+
+    EmbeddedChannel channel = new EmbeddedChannel(new WebSocketTransport(false, null, config, null, clientsBox));
+    io.netty.buffer.ByteBuf oversized = Unpooled.buffer(2048);
+    oversized.writeZero(2048);
+    BinaryWebSocketFrame frame = new BinaryWebSocketFrame(oversized);
+
+    channel.writeInbound(frame);
+
+    Object outbound = channel.readOutbound();
+    assertTrue(outbound instanceof CloseWebSocketFrame, "Expected CloseWebSocketFrame on oversized payload");
+    CloseWebSocketFrame closeFrame = (CloseWebSocketFrame) outbound;
+    try {
+      assertEquals(io.netty.handler.codec.http.websocketx.WebSocketCloseStatus.MESSAGE_TOO_BIG.code(),
+          closeFrame.statusCode());
+    } finally {
+      closeFrame.release();
+    }
+    assertEquals(0, oversized.refCnt(), "Oversized frame ByteBuf must be released without leak");
+    assertTrue(!channel.isOpen(), "Channel must close after MESSAGE_TOO_BIG");
+  }
+
+  @Test
+  public void testPermessageDeflateBombClosesChannelWithMessageTooBig() throws Exception {
+    com.socketio4j.socketio.Configuration config = new com.socketio4j.socketio.Configuration();
+    // Default 64KB decompression limit; compress 256KB of zeros into a tiny deflate payload (< 1KB wire size)
+    byte[] rawZeros = new byte[256 * 1024];
+    java.util.zip.Deflater deflater = new java.util.zip.Deflater(java.util.zip.Deflater.BEST_COMPRESSION, true);
+    deflater.setInput(rawZeros);
+    deflater.finish();
+    byte[] compressed = new byte[4096];
+    int compressedLen = deflater.deflate(compressed, 0, compressed.length, java.util.zip.Deflater.SYNC_FLUSH);
+    deflater.end();
+    // RFC 7692 section 7.2.1 strips trailing 0x00 0x00 0xFF 0xFF sync-flush marker
+    if (compressedLen >= 4
+        && compressed[compressedLen - 4] == 0x00
+        && compressed[compressedLen - 3] == 0x00
+        && compressed[compressedLen - 2] == (byte) 0xFF
+        && compressed[compressedLen - 1] == (byte) 0xFF) {
+      compressedLen -= 4;
+    }
+
+    ClientsBox clientsBox = mock(ClientsBox.class);
+    io.netty.handler.codec.http.websocketx.extensions.compression.PerMessageDeflateServerExtensionHandshaker handshaker =
+        new io.netty.handler.codec.http.websocketx.extensions.compression.PerMessageDeflateServerExtensionHandshaker(
+            6, false, 15, false, false, config.getDecompressionBufferSize());
+    io.netty.handler.codec.http.websocketx.extensions.WebSocketExtensionData extData =
+        new io.netty.handler.codec.http.websocketx.extensions.WebSocketExtensionData(
+            "permessage-deflate", Collections.emptyMap());
+    io.netty.handler.codec.http.websocketx.extensions.WebSocketServerExtension extension =
+        handshaker.handshakeExtension(extData);
+
+    EmbeddedChannel channel = new EmbeddedChannel(
+        extension.newExtensionDecoder(),
+        new WebSocketTransport(false, null, config, null, clientsBox));
+
+    // RSV1 = 4 marks a permessage-deflate compressed final frame
+    io.netty.buffer.ByteBuf wireBuf = Unpooled.copiedBuffer(compressed, 0, compressedLen);
+    io.netty.handler.codec.http.websocketx.TextWebSocketFrame bombFrame =
+        new io.netty.handler.codec.http.websocketx.TextWebSocketFrame(true, 4, wireBuf);
+
+    channel.writeInbound(bombFrame);
+
+    Object outbound = channel.readOutbound();
+    assertTrue(outbound instanceof CloseWebSocketFrame, "Deflate bomb must emit CloseWebSocketFrame");
+    CloseWebSocketFrame closeFrame = (CloseWebSocketFrame) outbound;
+    try {
+      assertEquals(io.netty.handler.codec.http.websocketx.WebSocketCloseStatus.MESSAGE_TOO_BIG.code(),
+          closeFrame.statusCode());
+    } finally {
+      closeFrame.release();
+    }
+    assertEquals(0, wireBuf.refCnt(), "Wire ByteBuf must be released");
+    assertTrue(!channel.isOpen(), "Channel must be closed on decompression bomb");
+  }
+
   private EmbeddedChannel createChannel() {
     ClientsBox clientsBox = mock(ClientsBox.class);
     ClientHead clientHead = mock(ClientHead.class);
