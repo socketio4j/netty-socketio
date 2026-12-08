@@ -920,6 +920,16 @@
                       "code": "java.field.serialVersionUIDUnchanged",
                       "old": "field com.socketio4j.socketio.protocol.Packet.serialVersionUID",
                       "justification": "Packet serialization schema evolved; serialVersionUID maintained for backwards compatibility"
+                    },
+                    {
+                      "code": "java.annotation.attributeValueChanged",
+                      "old": "method boolean com.socketio4j.socketio.quarkus.config.NettySocketIOBasicConfigMapping::randomSession()",
+                      "new": "method boolean com.socketio4j.socketio.quarkus.config.NettySocketIOBasicConfigMapping::randomSession()",
+                      "annotationType": "io.smallrye.config.WithDefault",
+                      "attribute": "value",
+                      "oldValue": "\"false\"",
+                      "newValue": "\"true\"",
+                      "justification": "Default randomSession to true to prevent session fixation and cross-node session ID collisions"
                     }
                   ]
                 }

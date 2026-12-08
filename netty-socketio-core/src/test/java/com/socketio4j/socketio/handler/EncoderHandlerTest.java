@@ -233,7 +233,35 @@ public class EncoderHandlerTest {
         HttpResponse response = channel.readOutbound();
         assertThat(response.status()).isEqualTo(HttpResponseStatus.OK);
         assertThat(response.headers().get("Content-Type")).isEqualTo("text/html");
-        assertThat(response.headers().get("Set-Cookie")).contains("io=" + sessionId);
+        String setCookie = response.headers().get("Set-Cookie");
+        assertThat(setCookie).contains("io=" + sessionId);
+        assertThat(setCookie).contains("Path=/socket.io");
+        assertThat(setCookie).containsIgnoringCase("HttpOnly");
+        assertThat(setCookie).contains("SameSite=Lax");
+        assertThat(setCookie).doesNotContain("Secure");
+    }
+
+    @Test
+    @DisplayName("Should include Secure cookie attribute when SSL is configured")
+    void shouldIncludeSecureCookieAttributeWhenSslConfigured() throws Exception {
+        com.socketio4j.socketio.SocketSslConfig sslConfig = new com.socketio4j.socketio.SocketSslConfig();
+        sslConfig.setKeyStore(new java.io.ByteArrayInputStream(new byte[] { 1 }));
+        configuration.setSocketSslConfig(sslConfig);
+        encoderHandler = new EncoderHandler(configuration, mockEncoder);
+        channel = new EmbeddedChannel(encoderHandler);
+
+        XHRPostMessage message = new XHRPostMessage(TEST_ORIGIN, sessionId);
+        channel.attr(EncoderHandler.ORIGIN).set(TEST_ORIGIN);
+        ChannelPromise promise = channel.newPromise();
+
+        encoderHandler.write(channel.pipeline().context(encoderHandler), message, promise);
+
+        HttpResponse response = channel.readOutbound();
+        String setCookie = response.headers().get("Set-Cookie");
+        assertThat(setCookie).contains("io=" + sessionId);
+        assertThat(setCookie).contains("Secure");
+        assertThat(setCookie).containsIgnoringCase("HttpOnly");
+        assertThat(setCookie).contains("SameSite=Lax");
     }
 
     @Test
