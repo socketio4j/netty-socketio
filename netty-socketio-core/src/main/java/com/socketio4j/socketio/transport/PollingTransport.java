@@ -86,7 +86,7 @@ public class PollingTransport extends ChannelInboundHandlerAdapter {
 
             List<String> transport = queryDecoder.parameters().get("transport");
 
-            if (transport != null && transport.size() == 1 && NAME.equals(transport.get(0))) {
+            if (isPollingRequest(queryDecoder.path(), transport)) {
                 List<String> sid = queryDecoder.parameters().get("sid");
                 List<String> j = queryDecoder.parameters().get("j");
                 List<String> b64 = queryDecoder.parameters().get("b64");
@@ -142,6 +142,16 @@ public class PollingTransport extends ChannelInboundHandlerAdapter {
             }
         }
         ctx.fireChannelRead(msg);
+    }
+
+    private boolean isPollingRequest(String path, List<String> transport) {
+        if (authorizeHandler != null) {
+            String expectedPath = authorizeHandler.getConnectPath();
+            if (expectedPath != null && !expectedPath.equals(path)) {
+                return false;
+            }
+        }
+        return transport != null && transport.size() == 1 && NAME.equals(transport.get(0));
     }
 
     private void handleMessage(FullHttpRequest req, UUID sessionId, QueryStringDecoder queryDecoder, ChannelHandlerContext ctx)

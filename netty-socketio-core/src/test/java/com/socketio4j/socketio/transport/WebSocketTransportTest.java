@@ -203,6 +203,70 @@ public class WebSocketTransportTest {
     verify(clientHead, never()).send(any());
   }
 
+  @Test
+  public void testUnauthenticatedAndMalformedWebSocketHttpRequestsCloseSocketsAndFreeSlots() throws Exception {
+    com.socketio4j.socketio.Configuration config = new com.socketio4j.socketio.Configuration();
+    config.setHostname("127.0.0.1");
+    config.setPort(0);
+    config.setMaxConnectionCount(1);
+    com.socketio4j.socketio.SocketIOServer server = new com.socketio4j.socketio.SocketIOServer(config);
+    server.start();
+    try {
+      int port = config.getPort();
+
+      // Vector A: subpath /socket.io/foo?transport=websocket must return 400 and close TCP socket
+      String respSubpath = sendRawHttpAndAssertEof(port,
+          "GET /socket.io/foo?transport=websocket HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      assertTrue(respSubpath.startsWith("HTTP/1.1 400"), "Expected 400 on subpath, got: " + respSubpath);
+
+      // Vector B: plain GET /socket.io/?EIO=4&transport=websocket without Upgrade must return 400 and close
+      String respNoUpgrade = sendRawHttpAndAssertEof(port,
+          "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      assertTrue(respNoUpgrade.startsWith("HTTP/1.1 400"), "Expected 400 without Upgrade, got: " + respNoUpgrade);
+
+      // Vector C: unsupported Sec-WebSocket-Version: 99 must return 426, close socket, and free maxConnectionCount slot
+      String respUnsupportedVer = sendRawHttpAndAssertEof(port,
+          "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\n"
+              + "Host: 127.0.0.1\r\n"
+              + "Upgrade: websocket\r\n"
+              + "Connection: Upgrade\r\n"
+              + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+              + "Sec-WebSocket-Version: 99\r\n\r\n");
+      assertTrue(respUnsupportedVer.startsWith("HTTP/1.1 426"), "Expected 426 on unsupported WS version, got: " + respUnsupportedVer);
+
+      // Vector D: OPTIONS preflight on transport=websocket must respond 200 and close socket
+      String respOptions = sendRawHttpAndAssertEof(port,
+          "OPTIONS /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\n"
+              + "Host: 127.0.0.1\r\n"
+              + "Origin: http://localhost:3000\r\n\r\n");
+      assertTrue(respOptions.startsWith("HTTP/1.1 200"), "Expected 200 on OPTIONS preflight, got: " + respOptions);
+
+      // Prove maxConnectionCount=1 slot was NOT leaked by any of the rejected requests above
+      String validPollingHandshake = sendRawHttpAndAssertEof(port,
+          "GET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      assertTrue(validPollingHandshake.startsWith("HTTP/1.1 200"),
+          "Valid client must still be accepted under maxConnectionCount=1, got: " + validPollingHandshake);
+    } finally {
+      server.stop();
+    }
+  }
+
+  private static String sendRawHttpAndAssertEof(int port, String rawRequest) throws Exception {
+    try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
+      socket.setSoTimeout(3000);
+      socket.getOutputStream().write(rawRequest.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      socket.getOutputStream().flush();
+      java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+      byte[] chunk = new byte[1024];
+      int read;
+      // read() only returns -1 when the server actually closes the TCP connection (FIN)
+      while ((read = socket.getInputStream().read(chunk)) != -1) {
+        buf.write(chunk, 0, read);
+      }
+      return new String(buf.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+  }
+
   private EmbeddedChannel createChannel() {
     ClientsBox clientsBox = mock(ClientsBox.class);
     ClientHead clientHead = mock(ClientHead.class);

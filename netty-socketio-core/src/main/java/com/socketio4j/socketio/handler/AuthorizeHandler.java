@@ -64,6 +64,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponse;
@@ -129,6 +130,10 @@ public class AuthorizeHandler extends ChannelInboundHandlerAdapter implements Di
         return origin == null || configuration == null || configuration.isOriginAllowed(origin);
     }
 
+    public String getConnectPath() {
+        return connectPath;
+    }
+
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
         SchedulerKey key = new SchedulerKey(Type.PING_TIMEOUT, ctx.channel());
@@ -144,7 +149,7 @@ public class AuthorizeHandler extends ChannelInboundHandlerAdapter implements Di
             }
 
             if (!configuration.isAllowCustomRequests()
-                    && !queryDecoder.path().startsWith(connectPath)) {
+                    && !queryDecoder.path().equals(connectPath)) {
                 if (log.isDebugEnabled()) {
                     log.debug("Rejecting invalid path request: {} from client: {}", req.uri(), channel.remoteAddress());
                 }
@@ -296,6 +301,14 @@ public class AuthorizeHandler extends ChannelInboundHandlerAdapter implements Di
             }
             log.error("Unsupported transport for request {}", req.uri());
             writeAndFlushTransportError(channel, origin);
+            return false;
+        }
+        if (Transport.WEBSOCKET == transport
+                && !req.headers().containsValue(HttpHeaderNames.UPGRADE, HttpHeaderValues.WEBSOCKET, true)) {
+            if (log.isDebugEnabled()) {
+                log.debug("Missing WebSocket Upgrade header for client: {}", channel.remoteAddress());
+            }
+            writeAndFlushBadRequest(channel);
             return false;
         }
 
