@@ -52,6 +52,8 @@ public abstract class BasicConfiguration {
 
     protected int maxHttpContentLength = 64 * 1024;
     protected int maxFramePayloadLength = 64 * 1024;
+    protected int maxBinaryPacketPayloadLength = 0;
+    protected int binaryPacketTimeout = 0;
     protected int maxConnectionCount = 0;
     protected int maxPendingPackets = 10000;
 
@@ -140,6 +142,8 @@ public abstract class BasicConfiguration {
         setPreferDirectBuffer(conf.isPreferDirectBuffer());
         setAckMode(conf.getAckMode());
         setMaxFramePayloadLength(conf.getMaxFramePayloadLength());
+        setMaxBinaryPacketPayloadLength(conf.getMaxBinaryPacketPayloadLength());
+        setBinaryPacketTimeout(conf.getBinaryPacketTimeout());
         setMaxPendingPackets(conf.getMaxPendingPackets());
         setUpgradeTimeout(conf.getUpgradeTimeout());
 
@@ -362,6 +366,43 @@ public abstract class BasicConfiguration {
 
     public int getMaxFramePayloadLength() {
         return maxFramePayloadLength;
+    }
+
+    /**
+     * Set maximum cumulative payload length in bytes allowed across the JSON header
+     * and all binary attachments of a single inbound binary Socket.IO packet
+     * ({@code BINARY_EVENT} or {@code BINARY_ACK}).
+     * <p>
+     * Values {@code <= 0} (the default) automatically derive the limit as
+     * {@code Math.max(4 MiB, Math.max(maxFramePayloadLength, maxHttpContentLength) * 2L)}.
+     *
+     * @param maxBinaryPacketPayloadLength maximum cumulative binary packet payload bytes,
+     *                                     or {@code <= 0} for automatic sizing
+     */
+    public void setMaxBinaryPacketPayloadLength(int maxBinaryPacketPayloadLength) {
+        this.maxBinaryPacketPayloadLength = maxBinaryPacketPayloadLength;
+    }
+
+    public int getMaxBinaryPacketPayloadLength() {
+        return maxBinaryPacketPayloadLength;
+    }
+
+    /**
+     * Set maximum time in milliseconds to wait for all attachment frames of an inbound
+     * binary Socket.IO packet before discarding the incomplete packet and releasing
+     * its buffered memory.
+     * <p>
+     * Values {@code <= 0} (the default) automatically fall back to {@link #getPingTimeout()}
+     * when positive, or {@code 60000} ms otherwise.
+     *
+     * @param binaryPacketTimeout timeout in milliseconds, or {@code <= 0} for automatic sizing
+     */
+    public void setBinaryPacketTimeout(int binaryPacketTimeout) {
+        this.binaryPacketTimeout = binaryPacketTimeout;
+    }
+
+    public int getBinaryPacketTimeout() {
+        return binaryPacketTimeout;
     }
 
     /**

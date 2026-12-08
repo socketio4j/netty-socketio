@@ -18,7 +18,9 @@ package com.socketio4j.socketio.leak;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,9 +36,12 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import com.socketio4j.socketio.Configuration;
+import com.socketio4j.socketio.DisconnectableHub;
+import com.socketio4j.socketio.HandshakeData;
 import com.socketio4j.socketio.Transport;
 import com.socketio4j.socketio.ack.AckManager;
 import com.socketio4j.socketio.handler.ClientHead;
+import com.socketio4j.socketio.handler.ClientsBox;
 import com.socketio4j.socketio.protocol.EngineIOVersion;
 import com.socketio4j.socketio.protocol.JacksonJsonSupport;
 import com.socketio4j.socketio.protocol.JsonSupport;
@@ -44,18 +49,25 @@ import com.socketio4j.socketio.protocol.Packet;
 import com.socketio4j.socketio.protocol.PacketDecoder;
 import com.socketio4j.socketio.protocol.PacketEncoder;
 import com.socketio4j.socketio.protocol.PacketType;
+import com.socketio4j.socketio.scheduler.CancelableScheduler;
+import com.socketio4j.socketio.store.StoreFactory;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import io.netty.util.CharsetUtil;
 import io.netty.util.ResourceLeakDetector;
 import io.netty.util.ResourceLeakDetectorFactory;
 import io.netty.util.ResourceLeakTracker;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
@@ -305,6 +317,151 @@ public class ByteBufLeakTest {
             leakDetected.set(false);
             leakDetails.set("");
             ignoreGlobalLeak.set(false);
+        }
+    }
+
+    @Test
+    public void testMultiAttachmentBinaryEventCyclesZeroLeaks() throws Exception {
+        jsonSupport.addEventMapping("", "binLeakEvent",
+                byte[].class, byte[].class, byte[].class,
+                byte[].class, byte[].class, byte[].class);
+
+        ClientHead realClient = createRealClientHead();
+        String headerPayload = "456-[\"binLeakEvent\","
+                + "{\"_placeholder\":true,\"num\":0},"
+                + "{\"_placeholder\":true,\"num\":1},"
+                + "{\"num\":2,\"_placeholder\":true},"
+                + "{\"_placeholder\":true,\"num\":3},"
+                + "{\"_placeholder\":true,\"num\":4},"
+                + "{\"num\":5,\"_placeholder\":true}]";
+
+        for (int cycle = 0; cycle < 150; cycle++) {
+            ByteBuf headerBuf = Unpooled.copiedBuffer(headerPayload, CharsetUtil.UTF_8);
+            try {
+                Packet headerPkt = decoder.decodePackets(headerBuf, realClient, Transport.WEBSOCKET);
+                assertNotNull(headerPkt);
+                assertFalse(headerPkt.isAttachmentsLoaded());
+            } finally {
+                headerBuf.release();
+            }
+
+            Packet completed = null;
+            for (int idx = 0; idx < 6; idx++) {
+                byte[] expected = new byte[]{(byte) cycle, (byte) idx, 10, 20, 30, 40, 50};
+                ByteBuf frameBuf = Unpooled.copiedBuffer(expected);
+                try {
+                    completed = decoder.decodePackets(frameBuf, realClient, Transport.WEBSOCKET);
+                } finally {
+                    frameBuf.release();
+                }
+            }
+            assertNotNull(completed);
+            assertTrue(completed.isAttachmentsLoaded());
+            assertNull(realClient.getLastBinaryPacket());
+            assertNull(realClient.getLastBinaryPacketSource());
+
+            @SuppressWarnings("unchecked")
+            List<Object> args = (List<Object>) completed.getData();
+            assertEquals(6, args.size());
+            for (int idx = 0; idx < 6; idx++) {
+                assertArrayEquals(
+                        new byte[]{(byte) cycle, (byte) idx, 10, 20, 30, 40, 50},
+                        (byte[]) args.get(idx));
+            }
+        }
+
+        forceGcAndDrainLeakQueue();
+        assertFalse(leakDetected.get(), leakDetails::get);
+    }
+
+    @Test
+    public void testAbortedPartialBinaryUploadAndMalformedPlaceholderZeroLeaks() throws Exception {
+        jsonSupport.addEventMapping("", "partialBin", byte[].class, byte[].class, byte[].class);
+
+        for (int cycle = 0; cycle < 100; cycle++) {
+            ClientHead partialClient = createRealClientHead();
+            ByteBuf headerBuf = Unpooled.copiedBuffer(
+                    "453-[\"partialBin\",{\"_placeholder\":true,\"num\":0},"
+                            + "{\"_placeholder\":true,\"num\":1},"
+                            + "{\"_placeholder\":true,\"num\":2}]",
+                    CharsetUtil.UTF_8);
+            try {
+                decoder.decodePackets(headerBuf, partialClient, Transport.WEBSOCKET);
+            } finally {
+                headerBuf.release();
+            }
+
+            for (int idx = 0; idx < 2; idx++) {
+                ByteBuf frameBuf = Unpooled.copiedBuffer(new byte[]{(byte) cycle, (byte) idx, 1, 2, 3});
+                try {
+                    decoder.decodePackets(frameBuf, partialClient, Transport.WEBSOCKET);
+                } finally {
+                    frameBuf.release();
+                }
+            }
+            // Abruptly disconnect before 3rd frame arrives
+            partialClient.onChannelDisconnect();
+            assertNull(partialClient.getLastBinaryPacket());
+
+            // Also exercise malformed placeholder exception path
+            ClientHead malformedClient = createRealClientHead();
+            ByteBuf badHeader = Unpooled.copiedBuffer(
+                    "452-[\"partialBin\",{\"_placeholder\":true,\"num\":0},{\"missing_num\":true}]",
+                    CharsetUtil.UTF_8);
+            try {
+                decoder.decodePackets(badHeader, malformedClient, Transport.WEBSOCKET);
+            } finally {
+                badHeader.release();
+            }
+
+            ByteBuf firstFrame = Unpooled.copiedBuffer(new byte[]{7, 8, 9});
+            try {
+                decoder.decodePackets(firstFrame, malformedClient, Transport.WEBSOCKET);
+            } finally {
+                firstFrame.release();
+            }
+
+            ByteBuf secondFrame = Unpooled.copiedBuffer(new byte[]{10, 11, 12});
+            try {
+                assertThrows(IllegalStateException.class,
+                        () -> decoder.decodePackets(secondFrame, malformedClient, Transport.WEBSOCKET));
+            } finally {
+                secondFrame.release();
+            }
+            assertNull(malformedClient.getLastBinaryPacket());
+            assertNull(malformedClient.getLastBinaryPacketSource());
+        }
+
+        forceGcAndDrainLeakQueue();
+        assertFalse(leakDetected.get(), leakDetails::get);
+    }
+
+    private ClientHead createRealClientHead() {
+        return new ClientHead(
+                UUID.randomUUID(),
+                ackManager,
+                mock(DisconnectableHub.class),
+                mock(StoreFactory.class),
+                mock(HandshakeData.class),
+                new ClientsBox(),
+                Transport.WEBSOCKET,
+                mock(CancelableScheduler.class),
+                configuration,
+                Collections.emptyMap());
+    }
+
+    private static void forceGcAndDrainLeakQueue() throws InterruptedException {
+        for (int i = 0; i < 10; i++) {
+            System.gc();
+            System.runFinalization();
+            Thread.sleep(20);
+            for (int j = 0; j < 8; j++) {
+                ByteBuf probe = io.netty.buffer.UnpooledByteBufAllocator.DEFAULT.heapBuffer(32);
+                probe.release();
+            }
+            if (leakDetected.get()) {
+                break;
+            }
         }
     }
 }

@@ -189,6 +189,8 @@ public class Packet implements Serializable {
     public void addAttachment(ByteBuf attachment) {
         if (this.attachments.size() < attachmentsCount) {
             this.attachments.add(attachment);
+        } else if (attachment != null && attachment.refCnt() > 0) {
+            attachment.release();
         }
     }
     public List<ByteBuf> getAttachments() {

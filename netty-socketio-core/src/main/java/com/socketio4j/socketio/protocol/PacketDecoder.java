@@ -18,7 +18,7 @@ package com.socketio4j.socketio.protocol;
 
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
-import java.util.LinkedList;
+import java.util.List;
 import java.util.Map;
 
 import org.jetbrains.annotations.Nullable;
@@ -34,6 +34,7 @@ import com.socketio4j.socketio.namespace.Namespace;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufInputStream;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.base64.Base64;
 import io.netty.util.CharsetUtil;
@@ -44,8 +45,6 @@ public class PacketDecoder {
     private static final int MAX_ATTACHMENTS = 64;
     private static final Logger log = LoggerFactory.getLogger(PacketDecoder.class);
     private final UTF8CharsScanner utf8scanner = new UTF8CharsScanner();
-
-    private final ByteBuf quotes = Unpooled.copiedBuffer("\"", CharsetUtil.UTF_8);
 
     private final JsonSupport jsonSupport;
     private final AckManager ackManager;
@@ -643,6 +642,24 @@ public class PacketDecoder {
      * @throws IOException if a decoding error occurs
      */
     private Packet addAttachment(ClientHead head, ByteBuf frame, Packet binaryPacket, Transport transport) throws IOException {
+        boolean succeeded = false;
+        try {
+            decodeAttachmentFrame(head, frame, binaryPacket, transport);
+            Packet result = completeAttachment(head, binaryPacket);
+            succeeded = true;
+            return result;
+        } finally {
+            if (!succeeded) {
+                releasePacketAttachments(binaryPacket);
+                head.clearPendingBinaryPacket();
+            }
+        }
+    }
+
+    private void decodeAttachmentFrame(ClientHead head,
+                                       ByteBuf frame,
+                                       Packet binaryPacket,
+                                       Transport transport) throws IOException {
         EngineIOVersion version = head.getEngineIOVersion();
         if (version == null) {
             log.warn("addAttachment called with null engineIOVersion for session {}, treating as V4",
@@ -652,124 +669,142 @@ public class PacketDecoder {
 
         int ri = frame.readerIndex();
         if (transport == Transport.POLLING) {
-            boolean wrapperFound = false;
+            decodePollingAttachmentFrame(head, frame, binaryPacket, version, ri);
+            return;
+        }
 
-            // 1. EIOv2/v3 Polling binary payload wrapper: 0x01 + length + 0xFF + 0x04 + payload
-            if (frame.readableBytes() > 0 && frame.getByte(ri) == 1) {
-                frame.readByte(); // skip 0x01
-                int maxLength = Math.min(frame.readableBytes(), 10);
-                int headEndIndex = frame.bytesBefore(maxLength, (byte) -1);
-                if (headEndIndex > 0) {
-                    for (int i = 0; i < headEndIndex; i++) {
-                        byte b = frame.getByte(frame.readerIndex() + i);
-                        if ((b < 0 || b > 9) && (b < '0' || b > '9')) {
-                            throw new IOException("Malformed polling wrapper: non-digit character in length header");
-                        }
-                    }
-                    long rawLen = readLegacyBinaryLength(frame, headEndIndex);
-                    if (rawLen < 0 || rawLen > Integer.MAX_VALUE) {
-                        throw new IOException("Malformed polling wrapper: length overflow " + rawLen);
-                    }
-                    int len = (int) rawLen;
-                    int payloadStart = frame.readerIndex() + 1; // skip 0xFF separator
-                    if (payloadStart + len > frame.writerIndex()) {
-                        throw new IOException("Malformed polling wrapper: length " + len
-                                + " exceeds remaining frame bytes " + (frame.writerIndex() - payloadStart));
-                    }
-                    ByteBuf payload = frame.slice(payloadStart, len);
-                    frame.readerIndex(payloadStart + len);
-                    wrapperFound = true;
+        // WebSocket transport
+        boolean isV3orV2WebSocket = (version == EngineIOVersion.V3 || version == EngineIOVersion.V2);
+        if (isV3orV2WebSocket
+                && frame.readableBytes() >= 1
+                && frame.getByte(ri) == 4) {
+            frame.readerIndex(ri + 1); // skip 0x04 type prefix for V2/V3
+        }
+        appendEncodedAttachment(head, binaryPacket, Base64.encode(frame));
+        frame.skipBytes(frame.readableBytes());
+    }
 
-                    // Strip leading 0x04 type prefix if present
-                    int payloadRi = payload.readerIndex();
-                    if (payload.readableBytes() >= 1 && payload.getByte(payloadRi) == 4) {
-                        payload.readerIndex(payloadRi + 1);
-                    }
-                    ByteBuf attachBuf = Base64.encode(payload);
-                    try {
-                        binaryPacket.addAttachment(Unpooled.copiedBuffer(attachBuf));
-                    } finally {
-                        attachBuf.release();
-                    }
-                } else {
-                    throw new IOException("Malformed polling wrapper: missing or invalid 0xFF separator");
-                }
-            }  else if (frame.readableBytes() >= 1 && frame.getByte(ri) == 'b') {
-                // 2. Polling Base64 text attachment: 'b4' (EIOv3) or 'b' (EIOv4)
-                // In EIOv4 multi-packet polling, attachments in the POST body are separated by 0x1e.
-                // Slice out the current attachment frame up to 0x1e so remaining attachments remain readable.
-                int sepPos = frame.bytesBefore((byte) 0x1E);
-                ByteBuf attachFrame;
-                if (sepPos >= 0) {
-                    attachFrame = frame.readSlice(sepPos);
-                    frame.skipBytes(1); // skip 0x1e record separator
-                    wrapperFound = true; // reader index already advanced to next packet
-                } else {
-                    attachFrame = frame;
-                }
+    private void decodePollingAttachmentFrame(ClientHead head,
+                                              ByteBuf frame,
+                                              Packet binaryPacket,
+                                              EngineIOVersion version,
+                                              int ri) throws IOException {
+        boolean wrapperFound = false;
 
-                int attachRi = attachFrame.readerIndex();
-                if ((version == EngineIOVersion.V2 || version == EngineIOVersion.V3)
-                        && attachFrame.readableBytes() >= 2
-                        && attachFrame.getByte(attachRi) == 'b'
-                        && attachFrame.getByte(attachRi + 1) == '4') {
-                    attachFrame.readerIndex(attachRi + 2); // skip 'b4' (EIOv2/v3)
-                } else if (attachFrame.readableBytes() >= 1 && attachFrame.getByte(attachRi) == 'b') {
-                    attachFrame.readerIndex(attachRi + 1); // skip 'b' (EIOv4)
-                }
-                // Already base64-encoded text payload
-                binaryPacket.addAttachment(Unpooled.copiedBuffer(attachFrame));
-                if (!wrapperFound) {
-                    attachFrame.skipBytes(attachFrame.readableBytes());
-                }
+        // 1. EIOv2/v3 Polling binary payload wrapper: 0x01 + length + 0xFF + 0x04 + payload
+        if (frame.readableBytes() > 0 && frame.getByte(ri) == 1) {
+            ByteBuf payload = extractLegacyPollingAttachmentPayload(frame);
+            wrapperFound = true;
+            int payloadRi = payload.readerIndex();
+            if (payload.readableBytes() >= 1 && payload.getByte(payloadRi) == 4) {
+                payload.readerIndex(payloadRi + 1);
+            }
+            appendEncodedAttachment(head, binaryPacket, Base64.encode(payload));
+        } else if (frame.readableBytes() >= 1 && frame.getByte(ri) == 'b') {
+            // 2. Polling Base64 text attachment: 'b4' (EIOv3) or 'b' (EIOv4)
+            int sepPos = frame.bytesBefore((byte) 0x1E);
+            ByteBuf attachFrame;
+            if (sepPos >= 0) {
+                attachFrame = frame.readSlice(sepPos);
+                frame.skipBytes(1); // skip 0x1e record separator
+                wrapperFound = true;
             } else {
-                // 3. Fallback polling binary payload
-                ByteBuf attachBuf = Base64.encode(frame);
-                try {
-                    binaryPacket.addAttachment(Unpooled.copiedBuffer(attachBuf));
-                } finally {
-                    attachBuf.release();
-                }
-                frame.skipBytes(frame.readableBytes());
+                attachFrame = frame;
             }
 
-            if (!wrapperFound && frame.readableBytes() > 0) {
-                frame.skipBytes(frame.readableBytes());
+            stripBase64AttachmentPrefix(attachFrame, version);
+            appendBase64SliceAttachment(head, binaryPacket, attachFrame);
+            if (!wrapperFound) {
+                attachFrame.skipBytes(attachFrame.readableBytes());
             }
-
         } else {
-            // WebSocket transport
-            boolean isV3orV2WebSocket = (version == EngineIOVersion.V3 || version == EngineIOVersion.V2);
-            if (isV3orV2WebSocket
-                    && frame.readableBytes() >= 1
-                    && frame.getByte(ri) == 4) {
-                frame.readerIndex(ri + 1); // skip 0x04 type prefix for V2/V3
-            }
-            ByteBuf attachBuf = Base64.encode(frame);
-            try {
-                binaryPacket.addAttachment(Unpooled.copiedBuffer(attachBuf));
-            } finally {
-                attachBuf.release();
-            }
+            // 3. Fallback polling binary payload
+            appendEncodedAttachment(head, binaryPacket, Base64.encode(frame));
             frame.skipBytes(frame.readableBytes());
         }
 
-        return completeAttachment(head, binaryPacket);
+        if (!wrapperFound && frame.readableBytes() > 0) {
+            frame.skipBytes(frame.readableBytes());
+        }
+    }
+
+    private ByteBuf extractLegacyPollingAttachmentPayload(ByteBuf frame) throws IOException {
+        frame.readByte(); // skip 0x01
+        int maxLength = Math.min(frame.readableBytes(), 10);
+        int headEndIndex = frame.bytesBefore(maxLength, (byte) -1);
+        if (headEndIndex <= 0) {
+            throw new IOException("Malformed polling wrapper: missing or invalid 0xFF separator");
+        }
+        for (int i = 0; i < headEndIndex; i++) {
+            byte b = frame.getByte(frame.readerIndex() + i);
+            if ((b < 0 || b > 9) && (b < '0' || b > '9')) {
+                throw new IOException("Malformed polling wrapper: non-digit character in length header");
+            }
+        }
+        long rawLen = readLegacyBinaryLength(frame, headEndIndex);
+        if (rawLen < 0 || rawLen > Integer.MAX_VALUE) {
+            throw new IOException("Malformed polling wrapper: length overflow " + rawLen);
+        }
+        int len = (int) rawLen;
+        int payloadStart = frame.readerIndex() + 1; // skip 0xFF separator
+        if (payloadStart + len > frame.writerIndex()) {
+            throw new IOException("Malformed polling wrapper: length " + len
+                    + " exceeds remaining frame bytes " + (frame.writerIndex() - payloadStart));
+        }
+        ByteBuf payload = frame.slice(payloadStart, len);
+        frame.readerIndex(payloadStart + len);
+        return payload;
+    }
+
+    private static void stripBase64AttachmentPrefix(ByteBuf attachFrame, EngineIOVersion version) {
+        int attachRi = attachFrame.readerIndex();
+        if ((version == EngineIOVersion.V2 || version == EngineIOVersion.V3)
+                && attachFrame.readableBytes() >= 2
+                && attachFrame.getByte(attachRi) == 'b'
+                && attachFrame.getByte(attachRi + 1) == '4') {
+            attachFrame.readerIndex(attachRi + 2); // skip 'b4' (EIOv2/v3)
+        } else if (attachFrame.readableBytes() >= 1 && attachFrame.getByte(attachRi) == 'b') {
+            attachFrame.readerIndex(attachRi + 1); // skip 'b' (EIOv4)
+        }
     }
 
     private Packet addLegacyPollingBinaryAttachment(ClientHead head,
                                                     ByteBuf payload,
                                                     Packet binaryPacket) throws IOException {
-        if (payload.isReadable() && payload.getByte(payload.readerIndex()) == 4) {
-            payload.skipBytes(1);
-        }
-        ByteBuf attachment = Base64.encode(payload);
+        boolean succeeded = false;
         try {
-            binaryPacket.addAttachment(Unpooled.copiedBuffer(attachment));
+            if (payload.isReadable() && payload.getByte(payload.readerIndex()) == 4) {
+                payload.skipBytes(1);
+            }
+            appendEncodedAttachment(head, binaryPacket, Base64.encode(payload));
+            Packet result = completeAttachment(head, binaryPacket);
+            succeeded = true;
+            return result;
         } finally {
-            attachment.release();
+            if (!succeeded) {
+                releasePacketAttachments(binaryPacket);
+                head.clearPendingBinaryPacket();
+            }
         }
-        return completeAttachment(head, binaryPacket);
+    }
+
+    private void appendEncodedAttachment(ClientHead head, Packet binaryPacket, ByteBuf encodedBuf)
+            throws IOException {
+        byte[] encodedBytes;
+        try {
+            head.recordBinaryAttachmentBytes(encodedBuf.readableBytes());
+            encodedBytes = ByteBufUtil.getBytes(encodedBuf);
+        } finally {
+            encodedBuf.release();
+        }
+        binaryPacket.addAttachment(Unpooled.wrappedBuffer(encodedBytes));
+    }
+
+    private void appendBase64SliceAttachment(ClientHead head, Packet binaryPacket, ByteBuf attachFrame)
+            throws IOException {
+        head.recordBinaryAttachmentBytes(attachFrame.readableBytes());
+        byte[] encodedBytes = ByteBufUtil.getBytes(attachFrame);
+        binaryPacket.addAttachment(Unpooled.wrappedBuffer(encodedBytes));
     }
 
     private Packet completeAttachment(ClientHead head, Packet binaryPacket) throws IOException {
@@ -777,41 +812,91 @@ public class PacketDecoder {
             return new Packet(PacketType.MESSAGE);
         }
 
-        LinkedList<ByteBuf> slices = new LinkedList<>();
         ByteBuf source = head.getLastBinaryPacketSource();
         if (source == null) {
             head.clearPendingBinaryPacket();
             throw new IllegalStateException("Missing binary packet source for session: " + head.getSessionId());
         }
+        int estimatedCapacity = source.readableBytes();
+        List<ByteBuf> attachments = binaryPacket.getAttachments();
+        for (int i = 0; i < attachments.size(); i++) {
+            estimatedCapacity += attachments.get(i).readableBytes() + 2;
+        }
+        ByteBuf assembled = Unpooled.buffer(estimatedCapacity);
+        boolean completed = false;
         try {
-            for (int i = 0; i < binaryPacket.getAttachments().size(); i++) {
-                ByteBuf attachment = binaryPacket.getAttachments().get(i);
-                ByteBuf scanValue = Unpooled.copiedBuffer("{\"_placeholder\":true,\"num\":" + i + "}", CharsetUtil.UTF_8);
-                int pos = PacketEncoder.find(source, scanValue);
+            for (int i = 0; i < attachments.size(); i++) {
+                ByteBuf attachment = attachments.get(i);
+                byte[] scanBytes = ("{\"_placeholder\":true,\"num\":" + i + "}").getBytes(CharsetUtil.UTF_8);
+                int pos = findBytes(source, scanBytes);
                 if (pos == -1) {
-                    scanValue = Unpooled.copiedBuffer("{\"num\":" + i + ",\"_placeholder\":true}", CharsetUtil.UTF_8);
-                    pos = PacketEncoder.find(source, scanValue);
+                    scanBytes = ("{\"num\":" + i + ",\"_placeholder\":true}").getBytes(CharsetUtil.UTF_8);
+                    pos = findBytes(source, scanBytes);
                     if (pos == -1) {
                         throw new IllegalStateException("Can't find attachment by index: " + i + " in packet source");
                     }
                 }
 
-                ByteBuf prefixBuf = source.slice(source.readerIndex(), pos - source.readerIndex());
-                slices.add(prefixBuf);
-                slices.add(quotes);
-                slices.add(attachment);
-                slices.add(quotes);
+                int prefixLength = pos - source.readerIndex();
+                if (prefixLength > 0) {
+                    assembled.writeBytes(source, source.readerIndex(), prefixLength);
+                }
+                assembled.writeByte('"');
+                assembled.writeBytes(attachment, attachment.readerIndex(), attachment.readableBytes());
+                assembled.writeByte('"');
 
-                source.readerIndex(pos + scanValue.readableBytes());
+                source.readerIndex(pos + scanBytes.length);
             }
-            slices.add(source.slice());
+            if (source.isReadable()) {
+                assembled.writeBytes(source, source.readerIndex(), source.readableBytes());
+            }
 
-            ByteBuf compositeBuf = Unpooled.wrappedBuffer(slices.toArray(new ByteBuf[0]));
-            parseBody(head, compositeBuf, binaryPacket);
+            parseBody(head, assembled, binaryPacket);
+            completed = true;
             return binaryPacket;
         } finally {
+            assembled.release();
+            if (!completed) {
+                releasePacketAttachments(binaryPacket);
+            }
             head.clearPendingBinaryPacket();
         }
+    }
+
+    private static int findBytes(ByteBuf buffer, byte[] search) {
+        if (search.length > buffer.readableBytes()) {
+            return -1;
+        }
+        int maxIndex = buffer.readerIndex() + buffer.readableBytes() - search.length;
+        for (int i = buffer.readerIndex(); i <= maxIndex; i++) {
+            if (matchesBytes(buffer, i, search)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean matchesBytes(ByteBuf buffer, int index, byte[] search) {
+        for (int i = 0; i < search.length; i++) {
+            if (buffer.getByte(index + i) != search[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void releasePacketAttachments(Packet packet) {
+        if (packet == null) {
+            return;
+        }
+        List<ByteBuf> attachments = packet.getAttachments();
+        for (int i = 0; i < attachments.size(); i++) {
+            ByteBuf attachment = attachments.get(i);
+            if (attachment != null && attachment.refCnt() > 0) {
+                attachment.release();
+            }
+        }
+        attachments.clear();
     }
 
     private void parseBody(ClientHead head, ByteBuf frame, Packet packet) throws IOException {

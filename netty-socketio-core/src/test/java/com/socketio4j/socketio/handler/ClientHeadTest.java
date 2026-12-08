@@ -16,6 +16,7 @@
  */
 package com.socketio4j.socketio.handler;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Queue;
 import java.util.UUID;
@@ -34,7 +35,9 @@ import com.socketio4j.socketio.Transport;
 import com.socketio4j.socketio.ack.AckManager;
 import com.socketio4j.socketio.messages.OutPacketMessage;
 import com.socketio4j.socketio.namespace.Namespace;
+import com.socketio4j.socketio.protocol.JacksonJsonSupport;
 import com.socketio4j.socketio.protocol.Packet;
+import com.socketio4j.socketio.protocol.PacketDecoder;
 import com.socketio4j.socketio.protocol.PacketType;
 import com.socketio4j.socketio.scheduler.CancelableScheduler;
 import com.socketio4j.socketio.scheduler.SchedulerKey;
@@ -54,6 +57,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -62,6 +66,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -444,5 +449,108 @@ public class ClientHeadTest {
         state.getPacketsQueue().clear();
         state.clearPacketsQueue();
         assertEquals(0, state.getPacketsQueue().size());
+    }
+
+    @Test
+    void testPartialPendingBinaryAttachmentsReleasedOnDisconnectAndReplace() {
+        Packet packet1 = new Packet(PacketType.MESSAGE);
+        packet1.setSubType(PacketType.BINARY_EVENT);
+        packet1.initAttachments(3);
+        ByteBuf att0 = Unpooled.copiedBuffer("att0", CharsetUtil.UTF_8);
+        ByteBuf att1 = Unpooled.copiedBuffer("att1", CharsetUtil.UTF_8);
+        packet1.addAttachment(att0);
+        packet1.addAttachment(att1);
+        ByteBuf source1 = Unpooled.copiedBuffer("source1", CharsetUtil.UTF_8);
+
+        clientHead.setPendingBinaryPacket(packet1, source1);
+
+        Packet packet2 = new Packet(PacketType.MESSAGE);
+        packet2.setSubType(PacketType.BINARY_EVENT);
+        packet2.initAttachments(2);
+        ByteBuf att2 = Unpooled.copiedBuffer("att2", CharsetUtil.UTF_8);
+        packet2.addAttachment(att2);
+        ByteBuf source2 = Unpooled.copiedBuffer("source2", CharsetUtil.UTF_8);
+
+        // Replacing packet1 must release source1 AND packet1's partial attachments
+        clientHead.setPendingBinaryPacket(packet2, source2);
+        assertEquals(0, source1.refCnt());
+        assertEquals(0, att0.refCnt());
+        assertEquals(0, att1.refCnt());
+        assertEquals(1, source2.refCnt());
+        assertEquals(1, att2.refCnt());
+
+        // Disconnecting must release source2 AND packet2's partial attachment
+        clientHead.onChannelDisconnect();
+        assertEquals(0, source2.refCnt());
+        assertEquals(0, att2.refCnt());
+        assertNull(clientHead.getLastBinaryPacket());
+    }
+
+    @Test
+    void testPendingBinaryPacketTimeoutDiscardsIncompleteAttachments() {
+        configuration.setBinaryPacketTimeout(2500);
+        Packet packet = new Packet(PacketType.MESSAGE);
+        packet.setSubType(PacketType.BINARY_EVENT);
+        packet.initAttachments(2);
+        ByteBuf partialAttachment = Unpooled.copiedBuffer("partial", CharsetUtil.UTF_8);
+        packet.addAttachment(partialAttachment);
+        ByteBuf source = Unpooled.copiedBuffer("source", CharsetUtil.UTF_8);
+
+        clientHead.setPendingBinaryPacket(packet, source);
+
+        SchedulerKey expectedKey = new SchedulerKey(SchedulerKey.Type.BINARY_PACKET_TIMEOUT, clientHead.getSessionId());
+        ArgumentCaptor<Runnable> timeoutCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(eq(expectedKey), timeoutCaptor.capture(), eq(2500L), eq(TimeUnit.MILLISECONDS));
+
+        timeoutCaptor.getValue().run();
+
+        assertNull(clientHead.getLastBinaryPacket());
+        assertNull(clientHead.getLastBinaryPacketSource());
+        assertEquals(0, source.refCnt());
+        assertEquals(0, partialAttachment.refCnt());
+    }
+
+    @Test
+    void testCumulativeBinaryPacketPayloadLimitRejectsAndReleasesMemory() throws Exception {
+        configuration.setMaxBinaryPacketPayloadLength(160);
+        JacksonJsonSupport jsonSupport = new JacksonJsonSupport();
+        jsonSupport.addEventMapping("", "upload", byte[].class, byte[].class, byte[].class);
+        PacketDecoder decoder = new PacketDecoder(jsonSupport, ackManager);
+
+        ByteBuf header = Unpooled.copiedBuffer(
+                "453-[\"upload\",{\"_placeholder\":true,\"num\":0},"
+                        + "{\"_placeholder\":true,\"num\":1},"
+                        + "{\"_placeholder\":true,\"num\":2}]",
+                CharsetUtil.UTF_8);
+        try {
+            Packet pending = decoder.decodePackets(header, clientHead, Transport.WEBSOCKET);
+            assertNotNull(pending);
+            assertFalse(pending.isAttachmentsLoaded());
+        } finally {
+            header.release();
+        }
+
+        // First 24-byte raw frame -> 32-byte Base64 (~142 cumulative bytes <= 160) succeeds
+        ByteBuf frame1 = Unpooled.copiedBuffer(new byte[24]);
+        try {
+            Packet interim = decoder.decodePackets(frame1, clientHead, Transport.WEBSOCKET);
+            assertNotNull(interim);
+            assertNotNull(clientHead.getLastBinaryPacket());
+        } finally {
+            frame1.release();
+        }
+
+        // Second 48-byte raw frame -> 64-byte Base64 (> 160 cumulative bytes) is rejected & cleaned up
+        ByteBuf frame2 = Unpooled.copiedBuffer(new byte[48]);
+        try {
+            IOException ex = assertThrows(IOException.class,
+                    () -> decoder.decodePackets(frame2, clientHead, Transport.WEBSOCKET));
+            assertTrue(ex.getMessage().contains("exceeds maximum allowed limit"));
+        } finally {
+            frame2.release();
+        }
+
+        assertNull(clientHead.getLastBinaryPacket());
+        assertNull(clientHead.getLastBinaryPacketSource());
     }
 }
