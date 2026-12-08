@@ -748,6 +748,35 @@ public class AuthorizeHandlerTest {
         org.mockito.Mockito.verify(disconnectedClient, org.mockito.Mockito.never()).send(org.mockito.Mockito.any(Packet.class));
     }
 
+    @Test
+    @DisplayName("Subpath Under Connect Path - Should Reject With Bad Request And Close Channel")
+    void testSubpathUnderConnectPath_ShouldReturnBadRequestAndCloseChannel() {
+        FullHttpRequest request = createHttpRequest(CONNECT_PATH + "foo?transport=websocket", TEST_ORIGIN);
+
+        channel.writeInbound(request);
+
+        assertThat(channel.isActive()).isFalse();
+        Object outbound = channel.outboundMessages().poll();
+        assertThat(outbound).isInstanceOf(DefaultHttpResponse.class);
+        assertThat(((DefaultHttpResponse) outbound).status()).isEqualTo(HttpResponseStatus.BAD_REQUEST);
+        assertThat(clientsBox.getClientsCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("WebSocket Transport Without Upgrade Header - Should Reject Before Allocating Session")
+    void testWebSocketHandshakeWithoutUpgradeHeader_ShouldReturnBadRequestWithoutSession() {
+        configuration.setTransports(Transport.WEBSOCKET, Transport.POLLING);
+        FullHttpRequest request = createHttpRequest(CONNECT_PATH + "?EIO=4&transport=websocket", TEST_ORIGIN);
+
+        channel.writeInbound(request);
+
+        assertThat(channel.isActive()).isFalse();
+        Object outbound = channel.outboundMessages().poll();
+        assertThat(outbound).isInstanceOf(DefaultHttpResponse.class);
+        assertThat(((DefaultHttpResponse) outbound).status()).isEqualTo(HttpResponseStatus.BAD_REQUEST);
+        assertThat(clientsBox.getClientsCount()).isZero();
+    }
+
 
     /**
      * Creates a test HTTP request with the specified URI and origin.

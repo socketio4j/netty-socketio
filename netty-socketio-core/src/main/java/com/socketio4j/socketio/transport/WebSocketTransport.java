@@ -30,7 +30,9 @@ import com.socketio4j.socketio.annotation.Internal;
 import com.socketio4j.socketio.handler.AuthorizeHandler;
 import com.socketio4j.socketio.handler.ClientHead;
 import com.socketio4j.socketio.handler.ClientsBox;
+import com.socketio4j.socketio.handler.EncoderHandler;
 import com.socketio4j.socketio.messages.PacketsMessage;
+import com.socketio4j.socketio.messages.XHROptionsMessage;
 import com.socketio4j.socketio.protocol.EngineIOVersion;
 import com.socketio4j.socketio.scheduler.CancelableScheduler;
 import com.socketio4j.socketio.scheduler.SchedulerKey;
@@ -45,6 +47,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpRequestDecoder;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -136,35 +139,9 @@ public class WebSocketTransport extends ChannelInboundHandlerAdapter {
             List<String> transport = queryDecoder.parameters().get("transport");
             List<String> sid = queryDecoder.parameters().get("sid");
 
-            if (transport != null && transport.size() == 1 && NAME.equals(transport.get(0))) {
+            if (isWebSocketRequest(path, transport)) {
                 try {
-                    String origin = req.headers().get(HttpHeaderNames.ORIGIN);
-                    if (origin != null && !configuration.isOriginAllowed(origin)) {
-                        log.warn("Blocked websocket request from disallowed origin: {}, client: {}", origin, ctx.channel().remoteAddress());
-                        writeForbidden(ctx);
-                        return;
-                    }
-                    if (!configuration.getTransports().contains(Transport.WEBSOCKET)) {
-                        log.debug("{} transport not supported by configuration.", Transport.WEBSOCKET);
-                        ctx.channel().close();
-                        return;
-                    }
-                    if (sid != null && sid.size() == 1 && sid.get(0) != null) {
-                        final UUID sessionId = UUID.fromString(sid.get(0));
-                        if (clientsBox.get(sessionId) == null) {
-                            writeBadRequest(ctx);
-                            return;
-                        }
-                        handshake(ctx, sessionId, path, req);
-                    } else if (sid == null) {
-                        ClientHead client = ctx.channel().attr(ClientHead.CLIENT).get();
-                        // first connection
-                        if (client != null) {
-                            handshake(ctx, client.getSessionId(), path, req);
-                        }
-                    } else {
-                        writeBadRequest(ctx);
-                    }
+                    handleHttpWebSocketRequest(ctx, req, path, sid);
                 } catch (IllegalArgumentException e) {
                     log.debug("Malformed WebSocket sid in {}", req.uri(), e);
                     writeBadRequest(ctx);
@@ -176,6 +153,57 @@ public class WebSocketTransport extends ChannelInboundHandlerAdapter {
             }
         } else {
             ctx.fireChannelRead(msg);
+        }
+    }
+
+    private boolean isWebSocketRequest(String path, List<String> transport) {
+        if (authorizeHandler != null) {
+            String expectedPath = authorizeHandler.getConnectPath();
+            if (expectedPath != null && !expectedPath.equals(path)) {
+                return false;
+            }
+        }
+        return transport != null && transport.size() == 1 && NAME.equals(transport.get(0));
+    }
+
+    private void handleHttpWebSocketRequest(ChannelHandlerContext ctx, FullHttpRequest req,
+            String path, List<String> sid) {
+        String origin = req.headers().get(HttpHeaderNames.ORIGIN);
+        if (origin != null && configuration != null && !configuration.isOriginAllowed(origin)) {
+            log.warn("Blocked websocket request from disallowed origin: {}, client: {}", origin, ctx.channel().remoteAddress());
+            writeForbidden(ctx);
+            return;
+        }
+        if (configuration != null && !configuration.getTransports().contains(Transport.WEBSOCKET)) {
+            log.debug("{} transport not supported by configuration.", Transport.WEBSOCKET);
+            ctx.channel().close();
+            return;
+        }
+        if (HttpMethod.OPTIONS.equals(req.method())) {
+            ctx.channel().attr(EncoderHandler.ORIGIN).set(origin);
+            ctx.channel().writeAndFlush(new XHROptionsMessage(origin, null));
+            return;
+        }
+        if (!HttpMethod.GET.equals(req.method())) {
+            writeBadRequest(ctx);
+            return;
+        }
+        if (sid != null && sid.size() == 1 && sid.get(0) != null) {
+            final UUID sessionId = UUID.fromString(sid.get(0));
+            if (clientsBox.get(sessionId) == null) {
+                writeBadRequest(ctx);
+                return;
+            }
+            handshake(ctx, sessionId, path, req);
+        } else if (sid == null) {
+            ClientHead client = ctx.channel().attr(ClientHead.CLIENT).get();
+            if (client != null) {
+                handshake(ctx, client.getSessionId(), path, req);
+            } else {
+                writeBadRequest(ctx);
+            }
+        } else {
+            writeBadRequest(ctx);
         }
     }
 
@@ -262,7 +290,22 @@ public class WebSocketTransport extends ChannelInboundHandlerAdapter {
                 closeClient(sessionId, channel);
             }
         } else {
-            WebSocketServerHandshakerFactory.sendUnsupportedVersionResponse(ctx.channel());
+            WebSocketServerHandshakerFactory.sendUnsupportedVersionResponse(channel)
+                    .addListener(ChannelFutureListener.CLOSE);
+            cleanupUnsupportedWebSocketSession(sessionId);
+        }
+    }
+
+    private void cleanupUnsupportedWebSocketSession(UUID sessionId) {
+        if (clientsBox == null || sessionId == null) {
+            return;
+        }
+        ClientHead clientHead = clientsBox.get(sessionId);
+        if (clientHead != null
+                && clientHead.getCurrentTransport() == Transport.WEBSOCKET
+                && clientHead.getNamespaces().isEmpty()) {
+            clientsBox.removeClient(sessionId, clientHead);
+            clientHead.disconnect();
         }
     }
 
