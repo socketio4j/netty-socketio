@@ -301,4 +301,23 @@ public class PacketTest extends BaseProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> packet.initAttachments(-1));
         assertThrows(IllegalArgumentException.class, () -> packet.initAttachments(65));
     }
+
+    @Test
+    public void testExtraAttachmentBeyondDeclaredCountIsReleased() {
+        Packet packet = new Packet(PacketType.MESSAGE);
+        packet.initAttachments(1);
+
+        io.netty.buffer.ByteBuf first = Unpooled.copiedBuffer("first".getBytes());
+        io.netty.buffer.ByteBuf extra = Unpooled.copiedBuffer("extra".getBytes());
+        assertEquals(1, first.refCnt());
+        assertEquals(1, extra.refCnt());
+
+        packet.addAttachment(first);
+        packet.addAttachment(extra);
+
+        assertEquals(1, packet.getAttachments().size());
+        assertEquals(1, first.refCnt());
+        assertEquals(0, extra.refCnt(), "Overflow attachment beyond declared attachmentsCount must be released");
+        first.release();
+    }
 }

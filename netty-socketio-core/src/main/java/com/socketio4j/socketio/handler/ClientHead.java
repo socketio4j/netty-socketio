@@ -16,6 +16,7 @@
  */
 package com.socketio4j.socketio.handler;
 
+import java.io.IOException;
 import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -66,6 +67,8 @@ import io.netty.util.AttributeKey;
 public class ClientHead {
 
     private static final Logger log = LoggerFactory.getLogger(ClientHead.class);
+    private static final long DEFAULT_MIN_BINARY_PACKET_PAYLOAD_LENGTH = 4L * 1024L * 1024L;
+    private static final long DEFAULT_BINARY_PACKET_TIMEOUT_MS = 60000L;
 
     public static final AttributeKey<ClientHead> CLIENT = AttributeKey.<ClientHead>valueOf("client");
 
@@ -90,10 +93,16 @@ public class ClientHead {
     private static final class PendingBinaryPacket {
         private final Packet packet;
         private final ByteBuf source;
+        private final AtomicLong accumulatedBytes;
 
         private PendingBinaryPacket(Packet packet, ByteBuf source) {
             this.packet = packet;
             this.source = source;
+            long initialBytes = 0L;
+            if (source != null) {
+                initialBytes = source.readableBytes();
+            }
+            this.accumulatedBytes = new AtomicLong(initialBytes);
         }
     }
 
@@ -653,15 +662,114 @@ public class ClientHead {
     public void setPendingBinaryPacket(@NotNull Packet packet, @NotNull ByteBuf source) {
         PendingBinaryPacket next = new PendingBinaryPacket(packet, source);
         PendingBinaryPacket prev = pendingBinaryPacket.getAndSet(next);
-        if (prev != null && prev.source != null && prev.source != source) {
-            prev.source.release();
+        if (prev != null) {
+            boolean releaseSource = prev.source != source;
+            boolean releaseAttachments = prev.packet != packet;
+            releasePendingBinaryPacket(prev, releaseSource, releaseAttachments);
         }
+        scheduleBinaryPacketTimeout(next);
     }
 
     public void clearPendingBinaryPacket() {
+        cancelBinaryPacketTimeout();
         PendingBinaryPacket prev = pendingBinaryPacket.getAndSet(null);
-        if (prev != null && prev.source != null) {
-            prev.source.release();
+        if (prev != null) {
+            boolean releaseAttachments = prev.packet != null && !prev.packet.isAttachmentsLoaded();
+            releasePendingBinaryPacket(prev, true, releaseAttachments);
+        }
+    }
+
+    public void recordBinaryAttachmentBytes(int attachmentBytes) throws IOException {
+        if (attachmentBytes < 0) {
+            return;
+        }
+        PendingBinaryPacket current = pendingBinaryPacket.get();
+        if (current == null) {
+            return;
+        }
+        long totalBytes = current.accumulatedBytes.addAndGet(attachmentBytes);
+        long maxAllowedBytes = resolveMaxBinaryPacketPayloadLength();
+        if (totalBytes > maxAllowedBytes) {
+            cancelBinaryPacketTimeout();
+            if (pendingBinaryPacket.compareAndSet(current, null)) {
+                releasePendingBinaryPacket(current, true, true);
+            }
+            throw new IOException("Cumulative binary packet payload (" + totalBytes
+                    + " bytes) exceeds maximum allowed limit (" + maxAllowedBytes + " bytes)");
+        }
+    }
+
+    private long resolveMaxBinaryPacketPayloadLength() {
+        if (configuration == null) {
+            return DEFAULT_MIN_BINARY_PACKET_PAYLOAD_LENGTH;
+        }
+        int configured = configuration.getMaxBinaryPacketPayloadLength();
+        if (configured > 0) {
+            return configured;
+        }
+        long maxSinglePayload = Math.max(
+                (long) configuration.getMaxFramePayloadLength(),
+                (long) configuration.getMaxHttpContentLength());
+        return Math.max(DEFAULT_MIN_BINARY_PACKET_PAYLOAD_LENGTH, maxSinglePayload * 2L);
+    }
+
+    private long resolveBinaryPacketTimeoutMs() {
+        if (configuration == null) {
+            return DEFAULT_BINARY_PACKET_TIMEOUT_MS;
+        }
+        int configured = configuration.getBinaryPacketTimeout();
+        if (configured > 0) {
+            return configured;
+        }
+        int pingTimeout = configuration.getPingTimeout();
+        if (pingTimeout > 0) {
+            return pingTimeout;
+        }
+        return DEFAULT_BINARY_PACKET_TIMEOUT_MS;
+    }
+
+    private void scheduleBinaryPacketTimeout(final PendingBinaryPacket expected) {
+        if (scheduler == null) {
+            return;
+        }
+        final SchedulerKey key = new SchedulerKey(Type.BINARY_PACKET_TIMEOUT, sessionId);
+        scheduler.cancel(key);
+        long timeoutMs = resolveBinaryPacketTimeoutMs();
+        if (timeoutMs <= 0L) {
+            return;
+        }
+        scheduler.schedule(key, new Runnable() {
+            @Override
+            public void run() {
+                if (pendingBinaryPacket.compareAndSet(expected, null)) {
+                    log.debug("Discarding timed-out incomplete binary packet for session: {}", sessionId);
+                    releasePendingBinaryPacket(expected, true, true);
+                }
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelBinaryPacketTimeout() {
+        if (scheduler != null) {
+            scheduler.cancel(new SchedulerKey(Type.BINARY_PACKET_TIMEOUT, sessionId));
+        }
+    }
+
+    private static void releasePendingBinaryPacket(PendingBinaryPacket pending,
+                                                   boolean releaseSource,
+                                                   boolean releaseAttachments) {
+        if (releaseSource && pending.source != null && pending.source.refCnt() > 0) {
+            pending.source.release();
+        }
+        if (releaseAttachments && pending.packet != null) {
+            List<ByteBuf> attachments = pending.packet.getAttachments();
+            for (int i = 0; i < attachments.size(); i++) {
+                ByteBuf attachment = attachments.get(i);
+                if (attachment != null && attachment.refCnt() > 0) {
+                    attachment.release();
+                }
+            }
+            attachments.clear();
         }
     }
 
