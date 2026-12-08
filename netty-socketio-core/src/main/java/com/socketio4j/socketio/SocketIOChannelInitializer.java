@@ -92,7 +92,7 @@ public class SocketIOChannelInitializer extends ChannelInitializer<Channel> impl
     private EncoderHandler encoderHandler;
     private WrongUrlHandler wrongUrlHandler;
 
-    private CancelableScheduler scheduler = new HashedWheelTimeoutScheduler();
+    private CancelableScheduler scheduler;
 
     private InPacketHandler packetHandler;
     private SslContext sslContext;
@@ -101,11 +101,19 @@ public class SocketIOChannelInitializer extends ChannelInitializer<Channel> impl
 
     @Override
     public void handlerAdded(ChannelHandlerContext ctx) {
-        scheduler.update(ctx);
+        if (scheduler != null) {
+            scheduler.update(ctx);
+        }
     }
 
     public void start(Configuration configuration, NamespacesHub namespacesHub) {
         this.configuration = configuration;
+
+        if (scheduler != null) {
+            scheduler.shutdown();
+        }
+        scheduler = new HashedWheelTimeoutScheduler();
+        clientsBox = new ClientsBox();
 
         ackManager = new AckManager(scheduler);
 
@@ -289,10 +297,17 @@ public class SocketIOChannelInitializer extends ChannelInitializer<Channel> impl
     }
 
     public void stop() {
-        ackManager.clear();
-        StoreFactory factory = configuration.getStoreFactory();
-        factory.shutdown();
-        scheduler.shutdown();
+        if (ackManager != null) {
+            ackManager.clear();
+        }
+        if (configuration != null && configuration.getStoreFactory() != null) {
+            StoreFactory factory = configuration.getStoreFactory();
+            factory.shutdown();
+        }
+        if (scheduler != null) {
+            scheduler.shutdown();
+            scheduler = null;
+        }
     }
 
 }
